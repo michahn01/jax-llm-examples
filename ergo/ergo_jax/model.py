@@ -36,6 +36,8 @@ from jax.experimental.layout import Format, Layout
 import jax.numpy as jnp
 from jax.sharding import reshard, PartitionSpec as P
 
+from . import kernels
+
 if hasattr(jax.config, "jax_partitioning"):
     jax.config.update("jax_partitioning", True)
 
@@ -145,6 +147,10 @@ class Config:
     quant_attn: bool = False
     quant_cache: bool = False
     quant_scale_dtype: jax.typing.DTypeLike = jnp.bfloat16
+    # kernels ("auto" or a specific backend name from ergo_jax.kernels)
+    prefill_attn_kernel: str = "auto"
+    decode_attn_kernel: str = "auto"
+    moe_gmm_kernel: str = "auto"
     # tokens & sampling
     pad_token_id: int = 0
     eos_token_id: int = 1
@@ -774,59 +780,6 @@ def apply_rotary_embedding(x: jax.Array, sin: jax.Array, cos: jax.Array) -> jax.
     return jnp.stack([out_even, out_odd], axis=-1).reshape(x.shape)
 
 
-def make_attention_mask(
-    q_len: int,
-    k_len: int,
-    q_segment_ids: jax.Array,
-    kv_segment_ids: jax.Array,
-    q_offset: jax.Array,
-    kv_offset: jax.Array,
-    causal: bool,
-    sliding_window: int | None = None,
-) -> jax.Array:
-    segment_mask = (q_segment_ids[:, :, None] == kv_segment_ids[:, None, :])[:, None, :, :]
-    if causal:
-        qk = (1, 1, q_len, k_len)
-        q_positions = jax.lax.broadcasted_iota(jnp.int32, qk, 2) + q_offset[:, None, None, None]
-        kv_positions = (jax.lax.broadcasted_iota(jnp.int32, qk, 3) + kv_offset[:, None, None, None]) % k_len
-        causal_mask = q_positions >= kv_positions
-        if sliding_window is not None:
-            causal_mask = causal_mask & ((q_positions - kv_positions) < sliding_window)
-        return segment_mask & causal_mask
-    return segment_mask
-
-
-def attention(
-    q: jax.Array,
-    k: jax.Array | QuantArray,
-    v: jax.Array | QuantArray,
-    q_segment_ids: jax.Array,
-    kv_segment_ids: jax.Array,
-    q_offset: jax.Array,
-    kv_offset: jax.Array,
-    cfg: Config,
-    sliding_window: int | None = None,
-) -> jax.Array:
-    """Grouped query attention."""
-    b, qh, t, d = q.shape
-    _, kh, T, _ = k.shape
-    scale = cfg.head_dim**-0.5
-    q_spec = P(BATCH_AXIS_NAME, ATTN_HEADS_AXIS_NAME, None, None)
-    qg_spec = P(BATCH_AXIS_NAME, ATTN_HEADS_AXIS_NAME, None, None, None)
-
-    q_ = q.reshape((b, kh, qh // kh, t, d), out_sharding=qg_spec)
-    qk = einsum("bhgtd,bhTd->bhgtT", q_, k, out_sharding=qg_spec) * scale
-    qk = qk.reshape((b, qh, t, T), out_sharding=q_spec)
-
-    mask = make_attention_mask(t, T, q_segment_ids, kv_segment_ids, q_offset, kv_offset, cfg.causal, sliding_window)
-    qk = jnp.where(mask, qk, -1e30)
-    attn = jax.nn.softmax(qk.astype(jnp.float32), axis=-1).astype(q.dtype)
-
-    attn_ = attn.reshape((b, kh, qh // kh, t, T), out_sharding=qg_spec)
-    qkv = einsum("bhgtN,bhNd->bhgtd", attn_, v, out_sharding=qg_spec).astype(cfg.dtype)
-    return qkv.reshape((b, qh, t, d), out_sharding=q_spec)
-
-
 class _CacheLayerState(NamedTuple):
     k: jax.Array | QuantArray
     v: jax.Array | QuantArray
@@ -956,7 +909,7 @@ def attention_block(
             cache_update = (k, v)
 
     with jax.named_scope("attention"):
-        attn_out = attention(q, k, v, q_segment_ids, kv_segment_ids, q_offset, kv_offset, cfg, sliding_window)
+        attn_out = kernels.attention(q, k, v, q_segment_ids, kv_segment_ids, q_offset, kv_offset, cfg, sliding_window)
 
     with jax.named_scope("o_proj"):
         attn_out = _contract_einsum(
@@ -1029,18 +982,6 @@ def _route_tokens_to_moe_experts(
     return topk_weights, topk_idx
 
 
-def _moe_gmm(lhs: jax.Array, rhs: jax.Array | QuantArray, group_sizes: jax.Array, topk_idx: jax.Array, cfg: Config):
-    assert lhs.ndim == 2 and rhs.ndim == 3
-    group_sizes = group_sizes.astype(jnp.int32)
-    with jax.named_scope("ragged_dot"):
-        if is_type(rhs, QuantArray):
-            scale = jnp.take_along_axis(rhs.scale, topk_idx[:, None], axis=-2)
-            ret = jax.lax.ragged_dot(lhs, rhs.quant, group_sizes) * scale
-        else:
-            ret = jax.lax.ragged_dot(lhs, rhs, group_sizes)
-    return ret.astype(cfg.dtype)
-
-
 def moe_block(x: jax.Array, layer: MoELayer, cfg: Config) -> jax.Array:
     assert x.ndim == 3
     l2p = lambda *axes: logical_to_physical(axes, cfg.rules)
@@ -1096,10 +1037,10 @@ def moe_block(x: jax.Array, layer: MoELayer, cfg: Config) -> jax.Array:
         group_sizes_shard = jax.lax.dynamic_slice_in_dim(group_sizes, expert_idx * expert_size, expert_size, 0)
 
         with jax.named_scope("we_up"):
-            ff_up = relu2(_moe_gmm(x_repeat_sort_, we_up, group_sizes_shard, expert_mapped_topk_idx_sort_, cfg))
+            ff_up = relu2(kernels.moe_gmm(x_repeat_sort_, we_up, group_sizes_shard, expert_mapped_topk_idx_sort_, cfg))
             ff_up = jnp.where(valid_group_mask_sort_[..., None], ff_up, 0).astype(cfg.dtype)
         with jax.named_scope("we_down"):
-            ff_out = _moe_gmm(ff_up, we_down, group_sizes_shard, expert_mapped_topk_idx_sort_, cfg)
+            ff_out = kernels.moe_gmm(ff_up, we_down, group_sizes_shard, expert_mapped_topk_idx_sort_, cfg)
 
         # Reduce across tensor-parallel shards before per-expert RMSNorm across full hidden_size.
         if tensor_axname is not None:

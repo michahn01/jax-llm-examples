@@ -29,6 +29,7 @@ if hasattr(jax.config, "jax_partitioning"):
     jax.config.update("jax_partitioning", True)
 
 from ergo_jax import hf_configs
+from ergo_jax import kernels
 from ergo_jax import model as ergo_jax
 
 
@@ -124,6 +125,40 @@ class TestModel(parameterized.TestCase):
             jax.tree.structure(cache_formats),
             jax.tree.structure(ergo_jax.KVCache.shardings(self.small_cfg, 2)),
         )
+
+
+class TestKernels(parameterized.TestCase):
+    def test_select_prefill_attn_kernel(self):
+        cases = [
+            ("auto", dict(platform="tpu", q_len=128, kv_len=512, head_dim=128), "splash"),
+            ("auto", dict(platform="tpu", q_len=32, kv_len=64, head_dim=16), "xla"),
+            ("auto", dict(platform="gpu", q_len=64, kv_len=64, head_dim=128), "cudnn"),
+            ("auto", dict(platform="cpu", q_len=128, kv_len=512, head_dim=128), "xla"),
+            ("xla", dict(platform="tpu", q_len=128, kv_len=512, head_dim=128), "xla"),
+        ]
+        for choice, ctx, expected in cases:
+            self.assertEqual(kernels.select_kernel(kernels.PREFILL_ATTN_KERNELS, choice, **ctx).name, expected)
+
+    def test_select_moe_gmm_kernel(self):
+        ctx = dict(platform="tpu", num_tokens=64, k=4096, m=1024)
+        self.assertEqual(kernels.select_kernel(kernels.MOE_GMM_KERNELS, "auto", **ctx).name, "xla")
+        self.assertEqual(
+            kernels.select_kernel(kernels.MOE_GMM_KERNELS, "decode_ragged_dot", **ctx).name, "decode_ragged_dot"
+        )
+
+    def test_select_kernel_errors(self):
+        with self.assertRaisesRegex(ValueError, "cannot be used"):
+            kernels.select_kernel(
+                kernels.PREFILL_ATTN_KERNELS, "splash", platform="cpu", q_len=128, kv_len=512, head_dim=128
+            )
+        with self.assertRaisesRegex(ValueError, "cannot be used"):
+            kernels.select_kernel(
+                kernels.MOE_GMM_KERNELS, "decode_ragged_dot", platform="tpu", num_tokens=2048, k=4096, m=1024
+            )
+        with self.assertRaisesRegex(ValueError, "Unknown kernel"):
+            kernels.select_kernel(
+                kernels.PREFILL_ATTN_KERNELS, "nonexistent", platform="cpu", q_len=64, kv_len=64, head_dim=128
+            )
 
 
 if __name__ == "__main__":
