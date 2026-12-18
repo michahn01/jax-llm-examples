@@ -90,7 +90,7 @@ if __name__ == "__main__":
     cfg = dataclasses.replace(
         cfg,
         mesh=mesh,
-        quant_attn=False,
+        quant_attn=False, # attention weights are not quantized as they are <1% of params
         quant_moe=quant,
         quant_mlp=quant,
         quant_cache=False,

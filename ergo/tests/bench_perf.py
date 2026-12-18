@@ -200,6 +200,12 @@ def main():
     parser.add_argument("--warmup-prefill", type=int, default=1, help="Warmup prefill iterations per shape.")
     parser.add_argument("--prefill-iters", type=int, default=3, help="Timed prefill iterations per shape.")
     parser.add_argument("--warmup-decode", type=int, default=2, help="Warmup decode steps before timing.")
+
+    # setting kernel to "auto" here means to use the automatic kernel dispatch mechanism
+    parser.add_argument("--prefill-attn-kernel", type=str, default="auto", help="Prefill attention kernel backend.")
+    parser.add_argument("--decode-attn-kernel", type=str, default="auto", help="Decode attention kernel backend.")
+    parser.add_argument("--moe-gmm-kernel", type=str, default="auto", help="MoE grouped matmul kernel backend.")
+
     args = parser.parse_args()
 
     jax.distributed.initialize()
@@ -240,12 +246,19 @@ def main():
         quant_moe=args.quant,
         quant_mlp=args.quant,
         quant_cache=args.quant_cache,
+        prefill_attn_kernel=args.prefill_attn_kernel,
+        decode_attn_kernel=args.decode_attn_kernel,
+        moe_gmm_kernel=args.moe_gmm_kernel,
         sample_temp=0.0,
     )
 
     _log(
         f"Ergo perf benchmark: devices={n_dev} mesh=({args.dp}, {args.tp}, {ep}) "
         f"quant={args.quant} quant_cache={args.quant_cache} max_seq_len={max_seq_len}"
+    )
+    _log(
+        f"Kernels: prefill_attn={cfg.prefill_attn_kernel} "
+        f"decode_attn={cfg.decode_attn_kernel} moe_gmm={cfg.moe_gmm_kernel}"
     )
 
     t_load = time.perf_counter()
